@@ -7,6 +7,7 @@ let initializeParams = null
 let diagnosticRequestCount = 0
 let registeredCapability = false
 const pendingClientRequests = new Map()
+const heldHovers = []
 let pullConfig = {
   delayMs: 0,
   registerOn: undefined,
@@ -151,6 +152,7 @@ function handle(raw) {
 
   if (data.method === "textDocument/didChange") {
     lastChange = data.params
+    for (const id of heldHovers.splice(0)) sendResponse(id, null)
     maybeRegister("didChange")
     return
   }
@@ -239,6 +241,21 @@ function handle(raw) {
       },
       workspaceDelayForIdentifier(data.params?.identifier ?? ""),
     )
+    return
+  }
+
+  if (data.method === "textDocument/hover" && process.env.FAKE_LSP_HOLD_HOVER) {
+    // Answered on the next didChange. The pushed diagnostic tells tests the request has arrived.
+    heldHovers.push(data.id)
+    sendNotification("textDocument/publishDiagnostics", {
+      uri: data.params.textDocument.uri,
+      diagnostics: [
+        {
+          range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } },
+          message: "hover held",
+        },
+      ],
+    })
     return
   }
 
