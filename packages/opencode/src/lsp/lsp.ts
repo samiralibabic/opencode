@@ -149,6 +149,12 @@ const layer = Layer.effect(
     // Per-client use for the idle sweep. Weak, so stopped clients need no cleanup.
     const lastUse = new WeakMap<LSPClient.Info, number>()
     const pending = new WeakMap<LSPClient.Info, number>()
+    const take = (client: LSPClient.Info) => pending.set(client, (pending.get(client) ?? 0) + 1)
+    const release = (clients: LSPClient.Info[], now: number) =>
+      clients.forEach((client) => {
+        pending.set(client, (pending.get(client) ?? 1) - 1)
+        lastUse.set(client, now)
+      })
 
     const state = yield* InstanceState.make<State>(
       Effect.fn("LSP.state")(function* (ctx) {
@@ -221,7 +227,20 @@ const layer = Layer.effect(
           yield* Effect.logInfo("stopping idle LSP servers", {
             servers: idle.map((client) => `${client.serverID} ${client.root}`).join(", "),
           })
-          yield* Effect.promise(() => Promise.all(idle.map((client) => client.shutdown())))
+          yield* Effect.forEach(
+            idle,
+            (client) =>
+              Effect.promise(() => client.shutdown()).pipe(
+                Effect.timeout("5 seconds"),
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("idle LSP server did not shut down cleanly", {
+                    server: `${client.serverID} ${client.root}`,
+                    cause: Cause.pretty(cause),
+                  }),
+                ),
+              ),
+            { concurrency: "unbounded", discard: true },
+          )
           yield* events.publish(Event.Updated, {})
         }).pipe(
           Effect.catchCause((cause) => Effect.logError("idle LSP sweep failed", { cause: Cause.pretty(cause) })),
@@ -239,15 +258,16 @@ const layer = Layer.effect(
       if (!containsPath(file, ctx)) return [] as LSPClient.Info[]
       const s = yield* InstanceState.get(state)
       const clock = yield* Clock.Clock
-      const clients = yield* Effect.promise(async () => {
+      const result: LSPClient.Info[] = []
+      // Picked clients count as in flight until the lookup settles, also while it still starts other
+      // servers for the file. The lookup releases them itself, so an interrupted caller leaks nothing,
+      // and the release stamps their last use, which keeps them through the handoff to the caller's hold.
+      const lookup = async () => {
         const extension = path.parse(file).ext || file
-        const result: LSPClient.Info[] = []
         let updated = 0
 
-        // Marks use as soon as a client is picked, before later awaits, so the idle sweep
-        // cannot stop it before the caller holds it.
         function pick(client: LSPClient.Info) {
-          lastUse.set(client, clock.currentTimeMillisUnsafe())
+          take(client)
           result.push(client)
         }
 
@@ -326,27 +346,24 @@ const layer = Layer.effect(
         }
 
         return { result, updated }
-      })
+      }
+      const clients = yield* Effect.promise(() =>
+        lookup().finally(() => release(result, clock.currentTimeMillisUnsafe())),
+      )
       yield* Effect.forEach(Array.from({ length: clients.updated }), () => events.publish(Event.Updated, {}), {
         discard: true,
       })
       return clients.result
     })
 
-    // Counts work in flight per client so the idle sweep never stops a server mid-request.
+    // Counts the caller's work in flight per client so the idle sweep never stops a server mid-request.
     const hold =
       (clients: LSPClient.Info[]) =>
       <A>(work: Effect.Effect<A>) =>
         Effect.acquireUseRelease(
-          Effect.sync(() => clients.forEach((client) => pending.set(client, (pending.get(client) ?? 0) + 1))),
+          Effect.sync(() => clients.forEach(take)),
           () => work,
-          () =>
-            Effect.map(Clock.currentTimeMillis, (now) =>
-              clients.forEach((client) => {
-                pending.set(client, (pending.get(client) ?? 1) - 1)
-                lastUse.set(client, now)
-              }),
-            ),
+          () => Effect.map(Clock.currentTimeMillis, (now) => release(clients, now)),
         )
 
     const run = Effect.fnUntraced(function* <T>(file: string, fn: (client: LSPClient.Info) => Promise<T>) {

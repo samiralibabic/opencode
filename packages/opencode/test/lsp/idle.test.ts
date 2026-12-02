@@ -9,7 +9,7 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { LSP } from "@/lsp/lsp"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { TestInstance } from "../fixture/fixture"
-import { pollWithTimeout, testEffect } from "../lib/effect"
+import { awaitWithTimeout, pollWithTimeout, testEffect } from "../lib/effect"
 
 const it = testEffect(
   Layer.mergeAll(
@@ -39,7 +39,8 @@ const sample = Effect.gen(function* () {
   return file
 })
 
-// The idle sweep publishes lsp.updated after it has shut the servers down.
+// The idle sweep publishes lsp.updated after it has shut the servers down. The wait runs on the
+// live clock so a sweep that never stops the server fails with a message instead of hanging.
 const nextUpdate = Effect.gen(function* () {
   const events = yield* EventV2Bridge.Service
   const updated = yield* Deferred.make<void>()
@@ -48,7 +49,7 @@ const nextUpdate = Effect.gen(function* () {
     return Effect.void
   })
   yield* Effect.addFinalizer(() => unsubscribe)
-  return Deferred.await(updated)
+  return awaitWithTimeout(Deferred.await(updated), "idle server was not stopped", "5 seconds").pipe(TestClock.withLive)
 })
 
 describe("LSP idle shutdown", () => {
