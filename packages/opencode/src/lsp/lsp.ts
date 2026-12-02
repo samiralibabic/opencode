@@ -8,7 +8,7 @@ import * as LSPServer from "./server"
 import { Config } from "@/config/config"
 import { Process } from "@/util/process"
 import { spawn as lspspawn } from "./launch"
-import { Effect, Layer, Context, Schema } from "effect"
+import { Cause, Clock, Duration, Effect, Layer, Context, Schedule, Schema } from "effect"
 import { InstanceState } from "@/effect/instance-state"
 import { containsPath } from "@/project/instance-context"
 import { NonNegativeInt } from "@opencode-ai/core/schema"
@@ -18,6 +18,7 @@ import { withTimeout } from "@/util/timeout"
 
 const LSP_REQUEST_TIMEOUT_MS = 10_000
 const LSP_WORKSPACE_SYMBOL_TIMEOUT_MS = 15_000
+const LSP_IDLE_TIMEOUT_MS = 10 * 60_000
 
 export const Event = LspEvent
 
@@ -145,6 +146,9 @@ const layer = Layer.effect(
     const config = yield* Config.Service
     const flags = yield* RuntimeFlags.Service
     const events = yield* EventV2Bridge.Service
+    // Per-client use for the idle sweep. Weak, so stopped clients need no cleanup.
+    const lastUse = new WeakMap<LSPClient.Info, number>()
+    const pending = new WeakMap<LSPClient.Info, number>()
 
     const state = yield* InstanceState.make<State>(
       Effect.fn("LSP.state")(function* (ctx) {
@@ -205,6 +209,27 @@ const layer = Layer.effect(
           }),
         )
 
+        // Language servers hold a lot of memory, so stop the ones unused for LSP_IDLE_TIMEOUT_MS.
+        // The next touch of a matching file spawns them again.
+        yield* Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis
+          const idle = s.clients.filter(
+            (client) => !pending.get(client) && now - (lastUse.get(client) ?? now) >= LSP_IDLE_TIMEOUT_MS,
+          )
+          if (!idle.length) return
+          s.clients = s.clients.filter((client) => !idle.includes(client))
+          yield* Effect.logInfo("stopping idle LSP servers", {
+            servers: idle.map((client) => `${client.serverID} ${client.root}`).join(", "),
+          })
+          yield* Effect.promise(() => Promise.all(idle.map((client) => client.shutdown())))
+          yield* events.publish(Event.Updated, {})
+        }).pipe(
+          Effect.catchCause((cause) => Effect.logError("idle LSP sweep failed", { cause: Cause.pretty(cause) })),
+          Effect.repeat(Schedule.spaced(Duration.minutes(1))),
+          Effect.delay(Duration.minutes(1)),
+          Effect.forkScoped,
+        )
+
         return s
       }),
     )
@@ -213,10 +238,18 @@ const layer = Layer.effect(
       const ctx = yield* InstanceState.context
       if (!containsPath(file, ctx)) return [] as LSPClient.Info[]
       const s = yield* InstanceState.get(state)
+      const clock = yield* Clock.Clock
       const clients = yield* Effect.promise(async () => {
         const extension = path.parse(file).ext || file
         const result: LSPClient.Info[] = []
         let updated = 0
+
+        // Marks use as soon as a client is picked, before later awaits, so the idle sweep
+        // cannot stop it before the caller holds it.
+        function pick(client: LSPClient.Info) {
+          lastUse.set(client, clock.currentTimeMillisUnsafe())
+          result.push(client)
+        }
 
         async function schedule(server: LSPServer.Info, root: string, key: string) {
           const handle = await server
@@ -264,7 +297,7 @@ const layer = Layer.effect(
 
           const match = s.clients.find((x) => x.root === root && x.serverID === server.id)
           if (match) {
-            result.push(match)
+            pick(match)
             continue
           }
 
@@ -272,7 +305,7 @@ const layer = Layer.effect(
           if (inflight) {
             const client = await inflight
             if (!client) continue
-            result.push(client)
+            pick(client)
             continue
           }
 
@@ -288,7 +321,7 @@ const layer = Layer.effect(
           const client = await task
           if (!client) continue
 
-          result.push(client)
+          pick(client)
           updated++
         }
 
@@ -300,9 +333,25 @@ const layer = Layer.effect(
       return clients.result
     })
 
+    // Counts work in flight per client so the idle sweep never stops a server mid-request.
+    const hold =
+      (clients: LSPClient.Info[]) =>
+      <A>(work: Effect.Effect<A>) =>
+        Effect.acquireUseRelease(
+          Effect.sync(() => clients.forEach((client) => pending.set(client, (pending.get(client) ?? 0) + 1))),
+          () => work,
+          () =>
+            Effect.map(Clock.currentTimeMillis, (now) =>
+              clients.forEach((client) => {
+                pending.set(client, (pending.get(client) ?? 1) - 1)
+                lastUse.set(client, now)
+              }),
+            ),
+        )
+
     const run = Effect.fnUntraced(function* <T>(file: string, fn: (client: LSPClient.Info) => Promise<T>) {
       const clients = yield* getClients(file)
-      return yield* Effect.promise(() => Promise.all(clients.map((x) => fn(x))))
+      return yield* Effect.promise(() => Promise.all(clients.map((x) => fn(x)))).pipe(hold(clients))
     })
 
     const runAll = Effect.fnUntraced(function* <T>(fn: (client: LSPClient.Info) => Promise<T>) {
@@ -372,7 +421,7 @@ const layer = Layer.effect(
             })
           }),
         ).catch(() => {}),
-      )
+      ).pipe(hold(clients))
     })
 
     const diagnostics = Effect.fn("LSP.diagnostics")(function* () {
